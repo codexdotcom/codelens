@@ -1,37 +1,13 @@
-// src/lib/ai-reviewer.ts
-// Server-side only — uses the Anthropic SDK and API key.
-// NEVER import this file from client components.
+// Server-side only — issues the primary code-review call.
+// Never import this module from a client component.
 
-import Anthropic from "@anthropic-ai/sdk";
-import type { SupportedLanguage, DifficultyLevel } from "./validation";
+import { REVIEW_MODEL, extractText, getAnthropicClient, parseJson } from "./anthropic";
+import type { ReviewIssue, ReviewResult } from "./types";
+import type { DifficultyLevel, SupportedLanguage } from "./validation";
 
-function getClient(): Anthropic {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) {
-    throw new Error("ANTHROPIC_API_KEY is not set. Add it to .env.local");
-  }
-  return new Anthropic({ apiKey });
-}
+export type { ReviewIssue, ReviewResult };
 
-export interface ReviewIssue {
-  type: "bug" | "style" | "performance" | "security";
-  severity: "low" | "medium" | "high" | "critical";
-  line?: number;
-  title: string;
-  explanation: string;
-  suggestion: string;
-  fixedCode?: string;
-}
-
-export interface ReviewResult {
-  summary: string;
-  issues: ReviewIssue[];
-  overallScore: number;
-  languageDetected: string;
-}
-
-function buildSystemPrompt(difficulty: DifficultyLevel): string {
-  const jsonSchema = `
+const JSON_SCHEMA = `
 {
   "summary": "string - 2-3 sentence overview of the code quality",
   "issues": [
@@ -49,11 +25,10 @@ function buildSystemPrompt(difficulty: DifficultyLevel): string {
   "languageDetected": "language name"
 }`;
 
-  if (difficulty === "beginner") {
-    return `You are a friendly, patient coding mentor reviewing a student's code. Your job is to help them learn and improve.
+const BEGINNER_PROMPT = `You are a friendly, patient coding mentor reviewing a student's code. Your job is to help them learn and improve.
 
 RESPONSE FORMAT: Return ONLY valid JSON matching this schema (no markdown, no backticks, no extra text, no thinking, no preamble):
-${jsonSchema}
+${JSON_SCHEMA}
 
 YOUR APPROACH FOR BEGINNER PROGRAMMERS:
 1. LANGUAGE: Use simple, everyday words. NO jargon without explaining it first. Instead of "null pointer dereference", say "trying to use something that doesn't exist yet (like opening an empty box)".
@@ -82,12 +57,11 @@ YOUR APPROACH FOR BEGINNER PROGRAMMERS:
 8. SUMMARY: Write the summary as if you're talking to a friend. Example: "Nice work getting started with this function! There are a few things we can fix to make it work better. The main thing is..."
 
 CRITICAL: Return ONLY the JSON object. No other text before or after it.`;
-  }
 
-  return `You are a senior staff engineer conducting a thorough code review. Be precise, technical, and comprehensive.
+const ADVANCED_PROMPT = `You are a senior staff engineer conducting a thorough code review. Be precise, technical, and comprehensive.
 
 RESPONSE FORMAT: Return ONLY valid JSON matching this schema (no markdown, no backticks, no extra text, no thinking, no preamble):
-${jsonSchema}
+${JSON_SCHEMA}
 
 YOUR APPROACH FOR ADVANCED DEVELOPERS:
 1. LANGUAGE: Use precise technical terminology. Reference specific concepts:
@@ -112,7 +86,7 @@ YOUR APPROACH FOR ADVANCED DEVELOPERS:
    - Performance (unnecessary allocations, O(n^2) loops, missing caching, blocking I/O)
    - Security (injection, XSS, CSRF, insecure deserialization, hardcoded secrets, timing attacks, path traversal)
 
-5. FIXED CODE: Provide fixedCode when the fix is non-obvious. For simple fixes (e.g., rename a variable), a clear description in the suggestion is sufficient.
+5. FIXED CODE: Provide fixedCode when the fix is non-obvious. For simple fixes (e.g. rename a variable), a clear description in the suggestion is sufficient.
 
 6. SCORING: Be rigorous. Deduct heavily for:
    - Security vulnerabilities (critical = -20, high = -15)
@@ -124,73 +98,54 @@ YOUR APPROACH FOR ADVANCED DEVELOPERS:
 7. SUMMARY: Be direct and specific. Example: "This implementation has a SQL injection vulnerability in the query builder and an O(n^2) sorting loop that will degrade at scale. The core logic is sound but needs hardening before production use."
 
 CRITICAL: Return ONLY the JSON object. No other text before or after it.`;
+
+function isCompleteIssue(issue: ReviewIssue): boolean {
+  return (
+    !!issue &&
+    typeof issue.type === "string" &&
+    typeof issue.title === "string" &&
+    typeof issue.explanation === "string" &&
+    typeof issue.suggestion === "string"
+  );
 }
 
+/**
+ * Review a snippet of code and return structured findings.
+ *
+ * The model is asked for raw JSON rather than prose so the response can be
+ * rendered directly; the result is shape-checked before being returned
+ * because the model is not schema-constrained.
+ */
 export async function reviewCode(
   code: string,
   language: SupportedLanguage,
   difficulty: DifficultyLevel
 ): Promise<ReviewResult> {
-  const client = getClient();
-
-  const message = await client.messages.create({
-    model: "claude-sonnet-5",
+  const message = await getAnthropicClient().messages.create({
+    model: REVIEW_MODEL,
     max_tokens: 16000,
+    system: difficulty === "beginner" ? BEGINNER_PROMPT : ADVANCED_PROMPT,
     messages: [
       {
         role: "user",
         content: `Review this ${language} code. Return ONLY valid JSON, nothing else:\n\n\`\`\`${language}\n${code}\n\`\`\``,
       },
     ],
-    system: buildSystemPrompt(difficulty),
-    thinking: {
-      type: "disabled",
-    },
+    thinking: { type: "disabled" },
   });
 
-  console.log(
-    "[ai-reviewer] Response stop_reason:",
-    message.stop_reason,
-    "content blocks:",
-    message.content.length,
-    "types:",
-    message.content.map((b) => b.type)
-  );
-
-  // Extract text from the response.
-  // Filter for text blocks only, skipping any thinking blocks.
-  const textParts = message.content
-    .filter((block): block is Anthropic.TextBlock => block.type === "text")
-    .map((block) => block.text);
-
-  const fullText = textParts.join("").trim();
-
-  if (!fullText) {
-    console.error(
-      "[ai-reviewer] No text in response. Block types:",
-      message.content.map((b) => b.type)
-    );
+  const text = extractText(message);
+  if (!text) {
     throw new Error("No text response from AI");
   }
 
-  // Parse and validate the JSON response
   let parsed: ReviewResult;
   try {
-    // Strip markdown fences if the model includes them despite instructions
-    let cleaned = fullText;
-    if (cleaned.startsWith("```")) {
-      cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```\s*$/i, "");
-    }
-    parsed = JSON.parse(cleaned);
+    parsed = parseJson<ReviewResult>(text);
   } catch {
-    console.error(
-      "[ai-reviewer] Failed to parse response. First 300 chars:",
-      fullText.substring(0, 300)
-    );
     throw new Error("Failed to parse AI response as JSON");
   }
 
-  // Basic shape validation
   if (
     typeof parsed.summary !== "string" ||
     !Array.isArray(parsed.issues) ||
@@ -199,23 +154,10 @@ export async function reviewCode(
     throw new Error("AI response has unexpected shape");
   }
 
-  // Clamp score to valid range
-  parsed.overallScore = Math.max(0, Math.min(100, Math.round(parsed.overallScore)));
-
-  // Validate each issue has required fields
-  parsed.issues = parsed.issues.filter(
-    (issue) =>
-      issue &&
-      typeof issue.type === "string" &&
-      typeof issue.title === "string" &&
-      typeof issue.explanation === "string" &&
-      typeof issue.suggestion === "string"
-  );
-
-  // Ensure languageDetected exists
-  if (!parsed.languageDetected) {
-    parsed.languageDetected = language;
-  }
-
-  return parsed;
+  return {
+    ...parsed,
+    overallScore: Math.max(0, Math.min(100, Math.round(parsed.overallScore))),
+    issues: parsed.issues.filter(isCompleteIssue),
+    languageDetected: parsed.languageDetected || language,
+  };
 }

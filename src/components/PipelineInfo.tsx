@@ -1,4 +1,3 @@
-// src/components/PipelineInfo.tsx
 "use client";
 
 import { useState } from "react";

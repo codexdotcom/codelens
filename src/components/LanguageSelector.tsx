@@ -1,4 +1,3 @@
-// src/components/LanguageSelector.tsx
 "use client";
 
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "@/lib/validation";

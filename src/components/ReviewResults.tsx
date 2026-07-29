@@ -1,28 +1,11 @@
-// src/components/ReviewResults.tsx
 "use client";
 
 import { useState, useCallback } from "react";
+import type { ReviewIssue, ReviewResult } from "@/lib/types";
 import CopyButton from "./CopyButton";
 
-interface ReviewIssue {
-  type: "bug" | "style" | "performance" | "security";
-  severity: "low" | "medium" | "high" | "critical";
-  line?: number;
-  title: string;
-  explanation: string;
-  suggestion: string;
-  fixedCode?: string;
-}
-
-interface ReviewData {
-  summary: string;
-  issues: ReviewIssue[];
-  overallScore: number;
-  languageDetected: string;
-}
-
 interface Props {
-  data: ReviewData | null;
+  data: ReviewResult | null;
   loading: boolean;
 }
 
@@ -147,7 +130,7 @@ function IssueRow({ issue, index }: { issue: ReviewIssue; index: number }) {
   );
 }
 
-async function generatePdf(data: ReviewData) {
+async function generatePdf(data: ReviewResult) {
   const { default: jsPDF } = await import("jspdf");
 
   const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
@@ -276,7 +259,7 @@ async function generatePdf(data: ReviewData) {
   pdf.save(`codelens-review-${Date.now()}.pdf`);
 }
 
-function ShareButton({ data }: { data: ReviewData }) {
+function ShareButton({ data }: { data: ReviewResult }) {
   const [copied, setCopied] = useState(false);
 
   const handleShare = useCallback(async () => {

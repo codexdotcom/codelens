@@ -1,191 +1,156 @@
-// src/lib/compound-agent.ts
-// Compound Agent: orchestrates the full review pipeline.
+// Orchestrates the review pipeline: retrieve -> review -> reconcile -> store.
 //
-// Pipeline:
-// 1. RETRIEVE — fetch similar past findings from the vector store
-// 2. REVIEW — run the primary AI code review
-// 3. RECONCILE — cross-check new findings against past findings for consistency
-// 4. STORE — save new findings to the vector store for future runs
+// The agent is "compound" because it chains more than one model call: one for
+// the review itself, and a second one that reconciles the new findings against
+// similar findings from past reviews so that comparable code gets comparable
+// feedback across runs.
 //
-// The agent is "compound" because it chains multiple LLM calls:
-// one for the review, one for consistency reconciliation (if past findings exist).
-// This ensures that similar code patterns get similar feedback across different runs.
+// Only the review step is fatal. Retrieval, reconciliation and storage are
+// progressive enhancements — if Pinecone is not configured or is unreachable,
+// the pipeline degrades to a plain single-pass review.
 
-import Anthropic from "@anthropic-ai/sdk";
-import { v4 as uuidv4 } from "uuid";
-import type { SupportedLanguage, DifficultyLevel } from "./validation";
-import { reviewCode, type ReviewResult, type ReviewIssue } from "./ai-reviewer";
-import {
-  retrieveSimilarFindings,
-  storeFindings,
-  type StoredFinding,
-  type SimilarFinding,
-} from "./vector-store";
+import { REVIEW_MODEL, extractText, getAnthropicClient, parseJson } from "./anthropic";
+import { reviewCode } from "./ai-reviewer";
+import type {
+  AgentResult,
+  PipelineStep,
+  PipelineStepName,
+  ReviewIssue,
+  ReviewResult,
+  SimilarFinding,
+  StoredFinding,
+} from "./types";
+import type { DifficultyLevel, SupportedLanguage } from "./validation";
+import { retrieveSimilarFindings, storeFindings } from "./vector-store";
 
-// ---- Types ----
+export type { AgentResult, PipelineStep };
 
-export interface AgentResult {
-  review: ReviewResult;
-  pastFindingsUsed: number;
-  consistencyNotes: string[];
-  findingsStored: number;
-  pipelineSteps: PipelineStep[];
+const MAX_PAST_FINDINGS = 5;
+const SNIPPET_CONTEXT_LINES = 5;
+
+function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : "Unknown error";
 }
-
-export interface PipelineStep {
-  step: "retrieve" | "review" | "reconcile" | "store";
-  durationMs: number;
-  status: "success" | "skipped" | "error";
-  detail?: string;
-}
-
-// ---- Agent ----
 
 /**
- * Run the full compound review pipeline.
- *
- * The retrieval step is non-blocking: if Pinecone is not configured
- * or unreachable, the agent falls back to a single-pass review.
- * This means the app works out of the box without Pinecone,
- * and vector retrieval is a progressive enhancement.
+ * Run a non-fatal pipeline step, recording its duration and outcome.
+ * Returns `undefined` if the step failed.
  */
+async function trackStep<T>(
+  steps: PipelineStep[],
+  step: PipelineStepName,
+  run: () => Promise<T>,
+  describe: (value: T) => string
+): Promise<T | undefined> {
+  const startedAt = Date.now();
+  try {
+    const value = await run();
+    steps.push({
+      step,
+      durationMs: Date.now() - startedAt,
+      status: "success",
+      detail: describe(value),
+    });
+    return value;
+  } catch (err) {
+    steps.push({
+      step,
+      durationMs: Date.now() - startedAt,
+      status: "error",
+      detail: describeError(err),
+    });
+    return undefined;
+  }
+}
+
 export async function runCompoundReview(
   code: string,
   language: SupportedLanguage,
   difficulty: DifficultyLevel
 ): Promise<AgentResult> {
   const pipelineSteps: PipelineStep[] = [];
-  let pastFindings: SimilarFinding[] = [];
-  let consistencyNotes: string[] = [];
-  let findingsStored = 0;
 
-  // ---- Step 1: RETRIEVE past findings ----
-  const retrieveStart = Date.now();
-  try {
-    pastFindings = await retrieveSimilarFindings(code, language, 5);
-    pipelineSteps.push({
-      step: "retrieve",
-      durationMs: Date.now() - retrieveStart,
-      status: "success",
-      detail: `Found ${pastFindings.length} similar past findings`,
-    });
-  } catch (err) {
-    pipelineSteps.push({
-      step: "retrieve",
-      durationMs: Date.now() - retrieveStart,
-      status: "error",
-      detail: err instanceof Error ? err.message : "Unknown error",
-    });
-    // Non-fatal — continue without past context
-  }
+  const pastFindings =
+    (await trackStep(
+      pipelineSteps,
+      "retrieve",
+      () => retrieveSimilarFindings(code, language, MAX_PAST_FINDINGS),
+      (findings) => `Found ${findings.length} similar past findings`
+    )) ?? [];
 
-  // ---- Step 2: REVIEW with primary AI ----
-  const reviewStart = Date.now();
+  const reviewStartedAt = Date.now();
   let review: ReviewResult;
   try {
     review = await reviewCode(code, language, difficulty);
-    pipelineSteps.push({
-      step: "review",
-      durationMs: Date.now() - reviewStart,
-      status: "success",
-      detail: `${review.issues.length} issues found, score ${review.overallScore}`,
-    });
   } catch (err) {
     pipelineSteps.push({
       step: "review",
-      durationMs: Date.now() - reviewStart,
+      durationMs: Date.now() - reviewStartedAt,
       status: "error",
-      detail: err instanceof Error ? err.message : "Unknown error",
+      detail: describeError(err),
     });
-    throw err; // This one IS fatal — can't continue without a review
+    throw err;
   }
+  pipelineSteps.push({
+    step: "review",
+    durationMs: Date.now() - reviewStartedAt,
+    status: "success",
+    detail: `${review.issues.length} issues found, score ${review.overallScore}`,
+  });
 
-  // ---- Step 3: RECONCILE for consistency ----
-  const reconcileStart = Date.now();
+  let consistencyNotes: string[] = [];
   if (pastFindings.length > 0 && review.issues.length > 0) {
-    try {
-      consistencyNotes = await reconcileFindings(
-        review.issues,
-        pastFindings,
-        language,
-        difficulty
-      );
-      pipelineSteps.push({
-        step: "reconcile",
-        durationMs: Date.now() - reconcileStart,
-        status: "success",
-        detail: `${consistencyNotes.length} consistency notes`,
-      });
-    } catch (err) {
-      pipelineSteps.push({
-        step: "reconcile",
-        durationMs: Date.now() - reconcileStart,
-        status: "error",
-        detail: err instanceof Error ? err.message : "Unknown error",
-      });
-      // Non-fatal — return the review as-is
-    }
+    consistencyNotes =
+      (await trackStep(
+        pipelineSteps,
+        "reconcile",
+        () => reconcileFindings(review.issues, pastFindings, language, difficulty),
+        (notes) => `${notes.length} consistency notes`
+      )) ?? [];
   } else {
     pipelineSteps.push({
       step: "reconcile",
       durationMs: 0,
       status: "skipped",
-      detail: pastFindings.length === 0
-        ? "No past findings to reconcile against"
-        : "No new issues to reconcile",
+      detail:
+        pastFindings.length === 0
+          ? "No past findings to reconcile against"
+          : "No new issues to reconcile",
     });
   }
 
-  // ---- Step 4: STORE new findings ----
-  const storeStart = Date.now();
-  try {
-    const findings: StoredFinding[] = review.issues.map((issue) => ({
-      id: uuidv4(),
-      type: issue.type,
-      severity: issue.severity,
-      title: issue.title,
-      explanation: issue.explanation,
-      suggestion: issue.suggestion,
-      language,
-      codeSnippet: extractRelevantSnippet(code, issue.line),
-      reviewedAt: new Date().toISOString(),
-    }));
+  const findings: StoredFinding[] = review.issues.map((issue) => ({
+    id: crypto.randomUUID(),
+    type: issue.type,
+    severity: issue.severity,
+    title: issue.title,
+    explanation: issue.explanation,
+    suggestion: issue.suggestion,
+    language,
+    codeSnippet: extractRelevantSnippet(code, issue.line),
+    reviewedAt: new Date().toISOString(),
+  }));
 
-    const result = await storeFindings(findings);
-    findingsStored = result.stored;
-    pipelineSteps.push({
-      step: "store",
-      durationMs: Date.now() - storeStart,
-      status: "success",
-      detail: `Stored ${findingsStored} findings`,
-    });
-  } catch (err) {
-    pipelineSteps.push({
-      step: "store",
-      durationMs: Date.now() - storeStart,
-      status: "error",
-      detail: err instanceof Error ? err.message : "Unknown error",
-    });
-    // Non-fatal
-  }
+  const storeResult = await trackStep(
+    pipelineSteps,
+    "store",
+    () => storeFindings(findings),
+    (result) => `Stored ${result.stored} findings`
+  );
 
   return {
     review,
     pastFindingsUsed: pastFindings.length,
     consistencyNotes,
-    findingsStored,
+    findingsStored: storeResult?.stored ?? 0,
     pipelineSteps,
   };
 }
 
 /**
- * Reconcile new findings against past findings for consistency.
- * Uses a second LLM call to compare and produce notes.
- *
- * Examples of consistency issues this catches:
- * - "You flagged X as HIGH severity before, but it's MEDIUM now"
- * - "This is the same pattern as finding Y — same suggestion applies"
- * - "You previously recommended approach A, but now suggest B"
+ * Compare the current findings against similar past ones and return short
+ * notes about any inconsistencies, e.g. the same pattern being rated HIGH in
+ * one review and MEDIUM in the next.
  */
 async function reconcileFindings(
   currentIssues: ReviewIssue[],
@@ -193,8 +158,6 @@ async function reconcileFindings(
   language: string,
   difficulty: DifficultyLevel
 ): Promise<string[]> {
-  const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY! });
-
   const currentSummary = currentIssues
     .map(
       (issue, i) =>
@@ -204,13 +167,13 @@ async function reconcileFindings(
 
   const pastSummary = pastFindings
     .map(
-      (pf, i) =>
-        `${i + 1}. [${pf.finding.severity.toUpperCase()} ${pf.finding.type}] ${pf.finding.title}: ${pf.finding.explanation} (similarity: ${(pf.score * 100).toFixed(0)}%)`
+      ({ finding, score }, i) =>
+        `${i + 1}. [${finding.severity.toUpperCase()} ${finding.type}] ${finding.title}: ${finding.explanation} (similarity: ${(score * 100).toFixed(0)}%)`
     )
     .join("\n");
 
-  const message = await client.messages.create({
-    model: "claude-sonnet-5",
+  const message = await getAnthropicClient().messages.create({
+    model: REVIEW_MODEL,
     max_tokens: 1024,
     system: `You are a QA reviewer checking code review consistency. Compare the current review findings against similar past findings. Return ONLY a JSON array of strings — each string is a brief consistency note. If everything is consistent, return an empty array []. Do not wrap in markdown.
 
@@ -228,42 +191,24 @@ Keep notes under 120 characters each. Return at most 5 notes.`,
     ],
   });
 
-  const textBlock = message.content.find((b) => b.type === "text");
-  if (!textBlock || textBlock.type !== "text") return [];
+  const text = extractText(message);
+  if (!text) return [];
 
   try {
-    let cleaned = textBlock.text.trim();
-    if (cleaned.startsWith("```")) {
-      cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```\s*$/i, "");
-    }
-    const parsed = JSON.parse(cleaned);
-    if (Array.isArray(parsed)) {
-      return parsed.filter((item): item is string => typeof item === "string");
-    }
-    return [];
+    const parsed = parseJson<unknown>(text);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((note): note is string => typeof note === "string");
   } catch {
     return [];
   }
 }
 
-/**
- * Extract a relevant code snippet around a line number.
- * Used when storing findings — we store the surrounding context,
- * not the entire file.
- */
-function extractRelevantSnippet(
-  code: string,
-  line?: number | null,
-  contextLines: number = 5
-): string {
-  if (!line) {
-    // No line number — take the first 10 lines
-    return code.split("\n").slice(0, 10).join("\n");
-  }
-
+/** Take the lines surrounding a finding so the vector store holds context, not the whole file. */
+function extractRelevantSnippet(code: string, line?: number | null): string {
   const lines = code.split("\n");
-  const start = Math.max(0, line - contextLines - 1);
-  const end = Math.min(lines.length, line + contextLines);
+  if (!line) return lines.slice(0, 10).join("\n");
 
+  const start = Math.max(0, line - SNIPPET_CONTEXT_LINES - 1);
+  const end = Math.min(lines.length, line + SNIPPET_CONTEXT_LINES);
   return lines.slice(start, end).join("\n");
 }

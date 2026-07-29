@@ -1,55 +1,45 @@
-// src/app/api/health/route.ts
-// GET /api/health — system health check
-// Returns status of all subsystems: API, rate limiter, vector store
-
 import { NextResponse } from "next/server";
+import { rateLimitConfig } from "@/lib/rate-limiter";
 import { checkVectorStoreHealth } from "@/lib/vector-store";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
-  const startTime = Date.now();
+function vectorStoreStatus(configured: boolean, reachable: boolean): string {
+  if (reachable) return "connected";
+  return configured ? "unreachable" : "not_configured";
+}
 
-  // Check Anthropic API key
+export async function GET() {
+  const startedAt = Date.now();
   const anthropicConfigured = !!process.env.ANTHROPIC_API_KEY;
 
-  // Check vector store
   let vectorStore = { configured: false, reachable: false, indexName: "" };
   try {
     vectorStore = await checkVectorStoreHealth();
   } catch {
-    // non-fatal
+    // A vector-store outage degrades the service but does not break it.
   }
-
-  const status = anthropicConfigured ? "healthy" : "degraded";
 
   return NextResponse.json(
     {
-      status,
+      status: anthropicConfigured ? "healthy" : "degraded",
       timestamp: new Date().toISOString(),
-      responseTimeMs: Date.now() - startTime,
+      responseTimeMs: Date.now() - startedAt,
       subsystems: {
         anthropic: {
           status: anthropicConfigured ? "configured" : "missing",
         },
         vectorStore: {
-          status: vectorStore.reachable
-            ? "connected"
-            : vectorStore.configured
-              ? "unreachable"
-              : "not_configured",
+          status: vectorStoreStatus(vectorStore.configured, vectorStore.reachable),
           index: vectorStore.indexName,
         },
         rateLimiter: {
           status: "active",
-          maxRequests: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS || "10", 10),
-          windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || "60000", 10),
+          maxRequests: rateLimitConfig.maxRequests,
+          windowMs: rateLimitConfig.windowMs,
         },
       },
     },
-    {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    }
+    { status: 200, headers: { "Content-Type": "application/json" } }
   );
 }

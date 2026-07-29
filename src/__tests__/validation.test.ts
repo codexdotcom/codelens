@@ -1,4 +1,3 @@
-// src/__tests__/validation.test.ts
 import { codeReviewSchema, sanitizeCode } from "@/lib/validation";
 
 describe("codeReviewSchema", () => {

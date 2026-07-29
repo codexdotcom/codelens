@@ -1,10 +1,9 @@
-// scripts/setup-pinecone.ts
-// Run with: npx tsx scripts/setup-pinecone.ts
-//
-// Creates the Pinecone index for storing review findings.
-// Only needs to run once per environment.
+// Creates the Pinecone index used to store review findings.
+// Run once per environment: npx tsx scripts/setup-pinecone.ts
 
 import { Pinecone } from "@pinecone-database/pinecone";
+
+const EMBEDDING_DIMENSIONS = 1024; // matches voyage-code-3
 
 async function main() {
   const apiKey = process.env.PINECONE_API_KEY;
@@ -16,11 +15,8 @@ async function main() {
   const indexName = process.env.PINECONE_INDEX || "codelens-reviews";
   const pc = new Pinecone({ apiKey });
 
-  // Check if index already exists
-  const existing = await pc.listIndexes();
-  const exists = existing.indexes?.some((idx) => idx.name === indexName);
-
-  if (exists) {
+  const { indexes } = await pc.listIndexes();
+  if (indexes?.some((index) => index.name === indexName)) {
     console.log(`Index "${indexName}" already exists. Nothing to do.`);
     return;
   }
@@ -28,7 +24,7 @@ async function main() {
   console.log(`Creating index "${indexName}"...`);
   await pc.createIndex({
     name: indexName,
-    dimension: 1024, // matches voyage-code-3 output dimension
+    dimension: EMBEDDING_DIMENSIONS,
     metric: "cosine",
     spec: {
       serverless: {
@@ -38,8 +34,7 @@ async function main() {
     },
   });
 
-  console.log(`Index "${indexName}" created successfully.`);
-  console.log("It may take a minute to become ready.");
+  console.log(`Index "${indexName}" created. It may take a minute to become ready.`);
 }
 
 main().catch((err) => {
