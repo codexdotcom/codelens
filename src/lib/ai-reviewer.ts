@@ -5,10 +5,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { SupportedLanguage, DifficultyLevel } from "./validation";
 
-/**
- * Initialize Anthropic client.
- * The API key is read from ANTHROPIC_API_KEY env var.
- */
 function getClient(): Anthropic {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
@@ -17,9 +13,6 @@ function getClient(): Anthropic {
   return new Anthropic({ apiKey });
 }
 
-/**
- * Shape of each issue found during review.
- */
 export interface ReviewIssue {
   type: "bug" | "style" | "performance" | "security";
   severity: "low" | "medium" | "high" | "critical";
@@ -30,9 +23,6 @@ export interface ReviewIssue {
   fixedCode?: string;
 }
 
-/**
- * Full review response from the AI.
- */
 export interface ReviewResult {
   summary: string;
   issues: ReviewIssue[];
@@ -40,29 +30,10 @@ export interface ReviewResult {
   languageDetected: string;
 }
 
-/**
- * Builds VERY different system prompts based on difficulty level.
- *
- * BEGINNER mode:
- * - Uses simple, everyday language
- * - Explains concepts from scratch (assumes no prior knowledge)
- * - Uses analogies and real-world comparisons
- * - Limits to top 5 most important issues
- * - Provides complete corrected code for every issue
- * - Encouraging, supportive tone
- *
- * ADVANCED mode:
- * - Uses precise technical terminology
- * - References OWASP, SOLID, Big-O, design patterns
- * - Covers subtle issues (race conditions, timing attacks, edge cases)
- * - No limit on issues — lists everything found
- * - May provide partial code fixes or just describe the approach
- * - Direct, professional tone
- */
 function buildSystemPrompt(difficulty: DifficultyLevel): string {
   const jsonSchema = `
 {
-  "summary": "string — 2-3 sentence overview of the code quality",
+  "summary": "string - 2-3 sentence overview of the code quality",
   "issues": [
     {
       "type": "bug" | "style" | "performance" | "security",
@@ -81,7 +52,7 @@ function buildSystemPrompt(difficulty: DifficultyLevel): string {
   if (difficulty === "beginner") {
     return `You are a friendly, patient coding mentor reviewing a student's code. Your job is to help them learn and improve.
 
-RESPONSE FORMAT: Return ONLY valid JSON matching this schema (no markdown, no backticks, no extra text):
+RESPONSE FORMAT: Return ONLY valid JSON matching this schema (no markdown, no backticks, no extra text, no thinking, no preamble):
 ${jsonSchema}
 
 YOUR APPROACH FOR BEGINNER PROGRAMMERS:
@@ -108,13 +79,14 @@ YOUR APPROACH FOR BEGINNER PROGRAMMERS:
 
 7. SCORING: Be generous but honest. Working code with style issues = 60-75. Working code with minor bugs = 50-65. Broken code = 20-45.
 
-8. SUMMARY: Write the summary as if you're talking to a friend. Example: "Nice work getting started with this function! There are a few things we can fix to make it work better. The main thing is..."`;
+8. SUMMARY: Write the summary as if you're talking to a friend. Example: "Nice work getting started with this function! There are a few things we can fix to make it work better. The main thing is..."
+
+CRITICAL: Return ONLY the JSON object. No other text before or after it.`;
   }
 
-  // ADVANCED mode
   return `You are a senior staff engineer conducting a thorough code review. Be precise, technical, and comprehensive.
 
-RESPONSE FORMAT: Return ONLY valid JSON matching this schema (no markdown, no backticks, no extra text):
+RESPONSE FORMAT: Return ONLY valid JSON matching this schema (no markdown, no backticks, no extra text, no thinking, no preamble):
 ${jsonSchema}
 
 YOUR APPROACH FOR ADVANCED DEVELOPERS:
@@ -149,9 +121,10 @@ YOUR APPROACH FOR ADVANCED DEVELOPERS:
    - Style issues (-1 to -3 each)
    Score 90+ only for genuinely excellent code with no significant issues.
 
-7. SUMMARY: Be direct and specific. Example: "This implementation has a SQL injection vulnerability in the query builder and an O(n^2) sorting loop that will degrade at scale. The core logic is sound but needs hardening before production use."`;
-}
+7. SUMMARY: Be direct and specific. Example: "This implementation has a SQL injection vulnerability in the query builder and an O(n^2) sorting loop that will degrade at scale. The core logic is sound but needs hardening before production use."
 
+CRITICAL: Return ONLY the JSON object. No other text before or after it.`;
+}
 
 export async function reviewCode(
   code: string,
@@ -161,20 +134,42 @@ export async function reviewCode(
   const client = getClient();
 
   const message = await client.messages.create({
-    model: "claude-sonnet-4-20250514",
-    max_tokens: 4096,
+    model: "claude-sonnet-5",
+    max_tokens: 16000,
     messages: [
       {
         role: "user",
-        content: `Review this ${language} code:\n\n\`\`\`${language}\n${code}\n\`\`\``,
+        content: `Review this ${language} code. Return ONLY valid JSON, nothing else:\n\n\`\`\`${language}\n${code}\n\`\`\``,
       },
     ],
     system: buildSystemPrompt(difficulty),
+    thinking: {
+      type: "disabled",
+    },
   });
 
-  // Extract text content from the response
-  const textBlock = message.content.find((block) => block.type === "text");
-  if (!textBlock || textBlock.type !== "text") {
+  console.log(
+    "[ai-reviewer] Response stop_reason:",
+    message.stop_reason,
+    "content blocks:",
+    message.content.length,
+    "types:",
+    message.content.map((b) => b.type)
+  );
+
+  // Extract text from the response.
+  // Filter for text blocks only, skipping any thinking blocks.
+  const textParts = message.content
+    .filter((block): block is Anthropic.TextBlock => block.type === "text")
+    .map((block) => block.text);
+
+  const fullText = textParts.join("").trim();
+
+  if (!fullText) {
+    console.error(
+      "[ai-reviewer] No text in response. Block types:",
+      message.content.map((b) => b.type)
+    );
     throw new Error("No text response from AI");
   }
 
@@ -182,14 +177,16 @@ export async function reviewCode(
   let parsed: ReviewResult;
   try {
     // Strip markdown fences if the model includes them despite instructions
-    let cleaned = textBlock.text.trim();
-    // Remove ```json ... ``` wrapping
+    let cleaned = fullText;
     if (cleaned.startsWith("```")) {
       cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```\s*$/i, "");
     }
     parsed = JSON.parse(cleaned);
   } catch {
-    console.error("[ai-reviewer] Failed to parse response:", textBlock.text.substring(0, 200));
+    console.error(
+      "[ai-reviewer] Failed to parse response. First 300 chars:",
+      fullText.substring(0, 300)
+    );
     throw new Error("Failed to parse AI response as JSON");
   }
 

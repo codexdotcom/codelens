@@ -10,49 +10,35 @@ interface Props {
 
 export default function DifficultyToggle({ value, onChange }: Props) {
   return (
-    <div className="flex items-center gap-2 sm:gap-3">
-      <span
-        className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider hidden sm:block"
-        style={{ color: "var(--text-muted)" }}
-      >
-        Level
-      </span>
-      <div
-        className="relative inline-flex items-center h-9 rounded-lg border overflow-hidden"
+    <div className="flex items-center" role="radiogroup" aria-label="Feedback level">
+      <button
+        onClick={() => onChange("beginner")}
+        role="radio"
+        aria-checked={value === "beginner"}
+        className="px-3 h-7 text-xs font-medium border transition-colors"
         style={{
-          backgroundColor: "var(--bg-secondary)",
-          borderColor: "var(--border-color)",
+          backgroundColor: value === "beginner" ? "var(--accent)" : "transparent",
+          color: value === "beginner" ? "var(--accent-text)" : "var(--text-muted)",
+          borderColor: value === "beginner" ? "var(--accent)" : "var(--border-color)",
+          borderRadius: "3px 0 0 3px",
         }}
-        role="radiogroup"
-        aria-label="Feedback difficulty level"
       >
-        <button
-          onClick={() => onChange("beginner")}
-          role="radio"
-          aria-checked={value === "beginner"}
-          className="relative z-10 px-3 sm:px-4 h-full text-xs font-semibold transition-all duration-200"
-          style={{
-            backgroundColor: value === "beginner" ? "var(--accent)" : "transparent",
-            color: value === "beginner" ? "#fff" : "var(--text-muted)",
-            borderRadius: "7px",
-          }}
-        >
-          🟢 Beginner
-        </button>
-        <button
-          onClick={() => onChange("advanced")}
-          role="radio"
-          aria-checked={value === "advanced"}
-          className="relative z-10 px-3 sm:px-4 h-full text-xs font-semibold transition-all duration-200"
-          style={{
-            backgroundColor: value === "advanced" ? "#ef4444" : "transparent",
-            color: value === "advanced" ? "#fff" : "var(--text-muted)",
-            borderRadius: "7px",
-          }}
-        >
-          🔴 Advanced
-        </button>
-      </div>
+        Beginner
+      </button>
+      <button
+        onClick={() => onChange("advanced")}
+        role="radio"
+        aria-checked={value === "advanced"}
+        className="px-3 h-7 text-xs font-medium border border-l-0 transition-colors"
+        style={{
+          backgroundColor: value === "advanced" ? "var(--accent)" : "transparent",
+          color: value === "advanced" ? "var(--accent-text)" : "var(--text-muted)",
+          borderColor: value === "advanced" ? "var(--accent)" : "var(--border-color)",
+          borderRadius: "0 3px 3px 0",
+        }}
+      >
+        Advanced
+      </button>
     </div>
   );
 }

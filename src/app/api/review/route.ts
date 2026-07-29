@@ -1,15 +1,18 @@
 // src/app/api/review/route.ts
+// POST /api/review — runs the compound review pipeline
+//
+// Pipeline: retrieve → review → reconcile → store
+// Security: rate limiting, schema validation, input sanitization
+
 import { NextRequest, NextResponse } from "next/server";
 import { codeReviewSchema, sanitizeCode } from "@/lib/validation";
 import { rateLimiter } from "@/lib/rate-limiter";
-import { reviewCode } from "@/lib/ai-reviewer";
+import { runCompoundReview } from "@/lib/compound-agent";
 import { z } from "zod";
 
 function getClientIp(request: NextRequest): string {
   const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    return forwarded.split(",")[0].trim();
-  }
+  if (forwarded) return forwarded.split(",")[0].trim();
   return request.headers.get("x-real-ip") || "unknown";
 }
 
@@ -24,11 +27,10 @@ function securityHeaders(): Record<string, string> {
 }
 
 export async function POST(request: NextRequest) {
-  console.log("[/api/review] Request received");
   const headers = securityHeaders();
 
   try {
-    // 1. Rate Limiting
+    // ---- Rate Limiting ----
     const clientIp = getClientIp(request);
     const rateResult = rateLimiter.check(clientIp);
 
@@ -39,12 +41,19 @@ export async function POST(request: NextRequest) {
       const retryAfter = Math.ceil(rateResult.resetMs / 1000);
       headers["Retry-After"] = String(retryAfter);
       return NextResponse.json(
-        { error: "Too many requests. Please wait before trying again.", retryAfterSeconds: retryAfter },
+        {
+          error: "Too many requests. Please wait before trying again.",
+          retryAfterSeconds: retryAfter,
+          rateLimit: {
+            remaining: 0,
+            resetInSeconds: retryAfter,
+          },
+        },
         { status: 429, headers }
       );
     }
 
-    // 2. Content-Type Validation
+    // ---- Content-Type ----
     const contentType = request.headers.get("content-type");
     if (!contentType?.includes("application/json")) {
       return NextResponse.json(
@@ -53,7 +62,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 3. Parse Request Body
+    // ---- Parse Body ----
     let body: unknown;
     try {
       body = await request.json();
@@ -64,34 +73,38 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    console.log("[/api/review] Body parsed, validating...");
-
-    // 4. Schema Validation
+    // ---- Validate ----
     const validated = codeReviewSchema.parse(body);
-
-    console.log("[/api/review] Validation passed, language:", validated.language);
-
-    // 5. Sanitize Input
     const sanitizedCode = sanitizeCode(validated.code);
 
-    // 6. Call AI Reviewer
-    const result = await reviewCode(
+    // ---- Run Compound Agent ----
+    const agentResult = await runCompoundReview(
       sanitizedCode,
       validated.language,
       validated.difficulty
     );
 
-    console.log("[/api/review] Review complete, returning result");
-
     return NextResponse.json(
-      { success: true, data: result },
+      {
+        success: true,
+        data: agentResult.review,
+        agent: {
+          pastFindingsUsed: agentResult.pastFindingsUsed,
+          consistencyNotes: agentResult.consistencyNotes,
+          findingsStored: agentResult.findingsStored,
+          pipeline: agentResult.pipelineSteps,
+        },
+        rateLimit: {
+          remaining: rateResult.remaining,
+          resetInSeconds: Math.ceil(rateResult.resetMs / 1000),
+        },
+      },
       { status: 200, headers }
     );
   } catch (error) {
-    // Zod validation errors
     if (error instanceof z.ZodError) {
-      const issues = "issues" in error ? error.issues : [];
-      const fieldErrors = issues.map((issue) => ({
+      const issues = error.issues || [];
+      const fieldErrors = issues.map((issue: z.ZodIssue) => ({
         field: issue.path.join("."),
         message: issue.message,
       }));
@@ -101,8 +114,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Log the full error server-side
-    console.error("[/api/review] INTERNAL ERROR:", {
+    console.error("[/api/review] Internal error:", {
       message: error instanceof Error ? error.message : String(error),
       stack: error instanceof Error ? error.stack : undefined,
     });
