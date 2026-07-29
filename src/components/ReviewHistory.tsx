@@ -1,80 +1,63 @@
-// src/components/ReviewHistory.tsx
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
-
-interface ReviewIssue {
-  type: "bug" | "style" | "performance" | "security";
-  severity: "low" | "medium" | "high" | "critical";
-  line?: number;
-  title: string;
-  explanation: string;
-  suggestion: string;
-  fixedCode?: string;
-}
-
-interface ReviewData {
-  summary: string;
-  issues: ReviewIssue[];
-  overallScore: number;
-  languageDetected: string;
-}
+import type { ReviewResult } from "@/lib/types";
+import type { DifficultyLevel, SupportedLanguage } from "@/lib/validation";
 
 export interface HistoryEntry {
   id: string;
   timestamp: number;
-  language: string;
-  difficulty: string;
+  language: SupportedLanguage;
+  difficulty: DifficultyLevel;
   score: number;
   issueCount: number;
-  codePreview: string; // First 80 chars of the code
-  review: ReviewData;
+  codePreview: string;
+  review: ReviewResult;
   code: string;
 }
 
 const STORAGE_KEY = "codelens-history";
 const MAX_ENTRIES = 10;
 
-/**
- * Read history from localStorage safely.
- * Returns empty array if anything goes wrong.
- */
+/** Guard against entries written by an older version of the app. */
+function isHistoryEntry(value: unknown): value is HistoryEntry {
+  const entry = value as Partial<HistoryEntry> | null;
+  return (
+    !!entry &&
+    typeof entry.id === "string" &&
+    typeof entry.code === "string" &&
+    typeof entry.timestamp === "number" &&
+    !!entry.review &&
+    Array.isArray(entry.review.issues)
+  );
+}
+
 function loadHistory(): HistoryEntry[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed;
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter(isHistoryEntry) : [];
   } catch {
     return [];
   }
 }
 
-/**
- * Save history to localStorage.
- * Silently fails if storage is full or unavailable.
- */
 function saveHistory(entries: HistoryEntry[]): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
   } catch {
-    // Storage full or unavailable — silently ignore
+    // Storage full or unavailable — history is best-effort.
   }
 }
 
-/**
- * Public function to add a review to history.
- * Called from the main page after a successful review.
- */
+/** Record a completed review, keeping only the most recent MAX_ENTRIES. */
 export function addToHistory(
   code: string,
-  language: string,
-  difficulty: string,
-  review: ReviewData
+  language: SupportedLanguage,
+  difficulty: DifficultyLevel,
+  review: ReviewResult
 ): void {
-  const entries = loadHistory();
-
   const entry: HistoryEntry = {
     id: `${Date.now()}-${Math.random().toString(36).substring(2, 8)}`,
     timestamp: Date.now(),
@@ -87,13 +70,16 @@ export function addToHistory(
     code,
   };
 
-  // Prepend new entry, cap at MAX_ENTRIES
-  const updated = [entry, ...entries].slice(0, MAX_ENTRIES);
-  saveHistory(updated);
+  saveHistory([entry, ...loadHistory()].slice(0, MAX_ENTRIES));
 }
 
 interface Props {
-  onRestore: (code: string, language: string, difficulty: string, review: ReviewData) => void;
+  onRestore: (
+    code: string,
+    language: SupportedLanguage,
+    difficulty: DifficultyLevel,
+    review: ReviewResult
+  ) => void;
 }
 
 export default function ReviewHistory({ onRestore }: Props) {
@@ -102,13 +88,6 @@ export default function ReviewHistory({ onRestore }: Props) {
 
   useEffect(() => {
     setEntries(loadHistory());
-  }, []);
-
-  // Refresh history when panel opens
-  useEffect(() => {
-    if (isOpen) {
-      setEntries(loadHistory());
-    }
   }, [isOpen]);
 
   const handleDelete = useCallback((id: string, e: React.MouseEvent) => {

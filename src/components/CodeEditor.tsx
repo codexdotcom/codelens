@@ -1,4 +1,3 @@
-// src/components/CodeEditor.tsx
 "use client";
 
 import { useCallback, useRef, useState, useEffect } from "react";

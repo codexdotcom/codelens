@@ -1,14 +1,8 @@
-// src/app/api/review/route.ts
-// POST /api/review — runs the compound review pipeline
-//
-// Pipeline: retrieve → review → reconcile → store
-// Security: rate limiting, schema validation, input sanitization
-
 import { NextRequest, NextResponse } from "next/server";
-import { codeReviewSchema, sanitizeCode } from "@/lib/validation";
-import { rateLimiter } from "@/lib/rate-limiter";
-import { runCompoundReview } from "@/lib/compound-agent";
 import { z } from "zod";
+import { runCompoundReview } from "@/lib/compound-agent";
+import { rateLimiter } from "@/lib/rate-limiter";
+import { codeReviewSchema, sanitizeCode } from "@/lib/validation";
 
 function getClientIp(request: NextRequest): string {
   const forwarded = request.headers.get("x-forwarded-for");
@@ -30,30 +24,24 @@ export async function POST(request: NextRequest) {
   const headers = securityHeaders();
 
   try {
-    // ---- Rate Limiting ----
-    const clientIp = getClientIp(request);
-    const rateResult = rateLimiter.check(clientIp);
+    const rateResult = rateLimiter.check(getClientIp(request));
+    const resetInSeconds = Math.ceil(rateResult.resetMs / 1000);
 
     headers["X-RateLimit-Remaining"] = String(rateResult.remaining);
-    headers["X-RateLimit-Reset"] = String(Math.ceil(rateResult.resetMs / 1000));
+    headers["X-RateLimit-Reset"] = String(resetInSeconds);
 
     if (!rateResult.allowed) {
-      const retryAfter = Math.ceil(rateResult.resetMs / 1000);
-      headers["Retry-After"] = String(retryAfter);
+      headers["Retry-After"] = String(resetInSeconds);
       return NextResponse.json(
         {
           error: "Too many requests. Please wait before trying again.",
-          retryAfterSeconds: retryAfter,
-          rateLimit: {
-            remaining: 0,
-            resetInSeconds: retryAfter,
-          },
+          retryAfterSeconds: resetInSeconds,
+          rateLimit: { remaining: 0, resetInSeconds },
         },
         { status: 429, headers }
       );
     }
 
-    // ---- Content-Type ----
     const contentType = request.headers.get("content-type");
     if (!contentType?.includes("application/json")) {
       return NextResponse.json(
@@ -62,7 +50,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // ---- Parse Body ----
     let body: unknown;
     try {
       body = await request.json();
@@ -73,13 +60,9 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // ---- Validate ----
     const validated = codeReviewSchema.parse(body);
-    const sanitizedCode = sanitizeCode(validated.code);
-
-    // ---- Run Compound Agent ----
     const agentResult = await runCompoundReview(
-      sanitizedCode,
+      sanitizeCode(validated.code),
       validated.language,
       validated.difficulty
     );
@@ -94,22 +77,18 @@ export async function POST(request: NextRequest) {
           findingsStored: agentResult.findingsStored,
           pipeline: agentResult.pipelineSteps,
         },
-        rateLimit: {
-          remaining: rateResult.remaining,
-          resetInSeconds: Math.ceil(rateResult.resetMs / 1000),
-        },
+        rateLimit: { remaining: rateResult.remaining, resetInSeconds },
       },
       { status: 200, headers }
     );
   } catch (error) {
     if (error instanceof z.ZodError) {
-      const issues = error.issues || [];
-      const fieldErrors = issues.map((issue: z.ZodIssue) => ({
+      const details = error.issues.map((issue) => ({
         field: issue.path.join("."),
         message: issue.message,
       }));
       return NextResponse.json(
-        { error: "Validation failed", details: fieldErrors },
+        { error: "Validation failed", details },
         { status: 400, headers }
       );
     }
@@ -119,6 +98,7 @@ export async function POST(request: NextRequest) {
       stack: error instanceof Error ? error.stack : undefined,
     });
 
+    // Details stay in the logs — the client only learns that it failed.
     return NextResponse.json(
       { error: "An internal error occurred. Please try again later." },
       { status: 500, headers }

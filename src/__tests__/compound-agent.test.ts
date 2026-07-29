@@ -1,8 +1,6 @@
-// src/__tests__/compound-agent.test.ts
-// Integration-style tests for the compound agent pipeline.
-// These test the orchestration logic without hitting real APIs.
+// Exercises the pipeline's orchestration and failure handling with the
+// review and vector-store calls stubbed out.
 
-// Mock the dependencies
 jest.mock("@/lib/ai-reviewer", () => ({
   reviewCode: jest.fn(),
 }));
@@ -65,7 +63,6 @@ describe("runCompoundReview", () => {
 
     const result = await runCompoundReview("x = 1", "python", "beginner");
 
-    // Review should still succeed
     expect(result.review).toEqual(mockReview);
     expect(result.pipelineSteps.find((s) => s.step === "retrieve")?.status).toBe("error");
     expect(result.pipelineSteps.find((s) => s.step === "review")?.status).toBe("success");

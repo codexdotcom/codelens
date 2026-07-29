@@ -23,7 +23,6 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
-    // Check localStorage first, then system preference
     const stored = localStorage.getItem("codelens-theme") as Theme | null;
     if (stored === "light" || stored === "dark") {
       setTheme(stored);

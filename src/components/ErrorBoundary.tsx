@@ -8,21 +8,17 @@ interface Props {
 
 interface State {
   hasError: boolean;
-  error: Error | null;
 }
 
 export default class ErrorBoundary extends Component<Props, State> {
-  constructor(props: Props) {
-    super(props);
-    this.state = { hasError: false, error: null };
-  }
+  state: State = { hasError: false };
 
-  static getDerivedStateFromError(error: Error): State {
-    return { hasError: true, error };
+  static getDerivedStateFromError(): State {
+    return { hasError: true };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    // Log to your error reporting service in production
+    // Swap for an error reporting service in production.
     console.error("[ErrorBoundary] Caught:", error, info.componentStack);
   }
 
@@ -55,10 +51,7 @@ export default class ErrorBoundary extends Component<Props, State> {
               Try refreshing the page.
             </p>
             <button
-              onClick={() => {
-                this.setState({ hasError: false, error: null });
-                window.location.reload();
-              }}
+              onClick={() => window.location.reload()}
               className="px-5 py-2.5 rounded-lg text-sm font-semibold text-white transition-colors"
               style={{ backgroundColor: "var(--accent)" }}
             >

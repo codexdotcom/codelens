@@ -1,4 +1,3 @@
-// src/components/DifficultyToggle.tsx
 "use client";
 
 import type { DifficultyLevel } from "@/lib/validation";

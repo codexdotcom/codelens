@@ -1,4 +1,3 @@
-// src/app/page.tsx
 "use client";
 
 import { useState, useCallback, useEffect } from "react";
@@ -9,45 +8,26 @@ import DifficultyToggle from "@/components/DifficultyToggle";
 import ThemeToggle from "@/components/ThemeToggle";
 import ReviewHistory, { addToHistory } from "@/components/ReviewHistory";
 import PipelineInfo from "@/components/PipelineInfo";
-import type { SupportedLanguage, DifficultyLevel } from "@/lib/validation";
-
-interface ReviewIssue {
-  type: "bug" | "style" | "performance" | "security";
-  severity: "low" | "medium" | "high" | "critical";
-  line?: number;
-  title: string;
-  explanation: string;
-  suggestion: string;
-  fixedCode?: string;
-}
-
-interface ReviewData {
-  summary: string;
-  issues: ReviewIssue[];
-  overallScore: number;
-  languageDetected: string;
-}
+import type { PipelineStep, ReviewResult } from "@/lib/types";
+import {
+  MAX_CODE_LENGTH,
+  type SupportedLanguage,
+  type DifficultyLevel,
+} from "@/lib/validation";
 
 interface AgentMeta {
   pastFindingsUsed: number;
   consistencyNotes: string[];
   findingsStored: number;
-  pipeline: Array<{
-    step: string;
-    durationMs: number;
-    status: string;
-    detail?: string;
-  }>;
+  pipeline: PipelineStep[];
   rateLimit?: { remaining: number; resetInSeconds: number };
 }
-
-const MAX_CODE_LENGTH = 15000;
 
 export default function Home() {
   const [code, setCode] = useState("");
   const [language, setLanguage] = useState<SupportedLanguage>("python");
   const [difficulty, setDifficulty] = useState<DifficultyLevel>("beginner");
-  const [review, setReview] = useState<ReviewData | null>(null);
+  const [review, setReview] = useState<ReviewResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mobileView, setMobileView] = useState<"editor" | "results">("editor");
@@ -115,10 +95,15 @@ export default function Home() {
   }, [code, language, difficulty]);
 
   const handleRestore = useCallback(
-    (restoredCode: string, restoredLang: string, restoredDiff: string, restoredReview: ReviewData) => {
+    (
+      restoredCode: string,
+      restoredLang: SupportedLanguage,
+      restoredDiff: DifficultyLevel,
+      restoredReview: ReviewResult
+    ) => {
       setCode(restoredCode);
-      setLanguage(restoredLang as SupportedLanguage);
-      setDifficulty(restoredDiff as DifficultyLevel);
+      setLanguage(restoredLang);
+      setDifficulty(restoredDiff);
       setReview(restoredReview);
       setError(null);
       setAgentMeta(null);
